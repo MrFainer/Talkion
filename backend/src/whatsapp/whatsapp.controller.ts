@@ -50,6 +50,12 @@ export class WhatsappController {
     return this.whatsappService.getQrCode(teacherId);
   }
 
+  @Post('refresh/:teacherId')
+  async refreshInstance(@Param('teacherId') teacherId: string) {
+    if (!teacherId) throw new BadRequestException('teacherId is required');
+    return this.whatsappService.refreshInstance(teacherId);
+  }
+
   @Post('webhook/register')
   async registerWebhook(@Body() body: { teacherId: string }) {
     if (!body.teacherId) throw new BadRequestException('teacherId is required');

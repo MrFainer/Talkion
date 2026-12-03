@@ -200,6 +200,28 @@ export default function WhatsappPage() {
     }
   }, [normalizedStatus, fetchSyncStatus, user?.id]);
 
+  const handleRefreshInstance = async () => {
+    if (!user?.id) return;
+    setActionLoading(true);
+    try {
+      const res = await api.post(`/whatsapp/refresh/${user.id}`);
+      if (res.data?.refreshed) {
+        toast.success("Instância reiniciada. Reconectando o WhatsApp...");
+      } else {
+        toast.warning("Não foi possível reiniciar a instância agora.");
+      }
+      await fetchStatus();
+      await fetchQrCode();
+      await fetchSyncStatus();
+    } catch (error: any) {
+      toast.error(
+        error.response?.data?.message || "Erro ao atualizar a instância.",
+      );
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
   const handleLogout = async () => {
     if (!user?.id) return;
     setActionLoading(true);
@@ -249,6 +271,16 @@ export default function WhatsappPage() {
                 </div>
                 <div className={`h-3 w-3 rounded-full ${normalizedStatus === "open" ? "bg-green-500" : "bg-red-500"}`} />
               </div>
+
+              <Button
+                variant="outline"
+                onClick={handleRefreshInstance}
+                disabled={actionLoading || loading}
+                className="w-full"
+              >
+                <RefreshCw className={`h-4 w-4 mr-2 ${actionLoading ? "animate-spin" : ""}`} />
+                Atualizar instância
+              </Button>
 
               {normalizedStatus === "open" && (
                 <div className="pt-4 border-t">

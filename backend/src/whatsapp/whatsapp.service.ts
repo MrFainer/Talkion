@@ -107,6 +107,9 @@ export class WhatsappService {
   });
   private readonly qrCodeCache = new Map<string, QrCodeCacheEntry>();
   private readonly qrCodeTtlMs = 30_000;
+  private readonly webhookConfiguredInstances = new Set<string>();
+  private readonly webhookFailureCooldown = new Map<string, number>();
+  private readonly webhookRetryCooldownMs = 5 * 60_000;
   private readonly syncStateByTeacher = new Map<string, WhatsappSyncState>();
   private readonly teacherNameCache = new Map<
     string,
@@ -174,6 +177,31 @@ export class WhatsappService {
     return name;
   }
 
+  private async getTeacherEmail(teacherId: string) {
+    const user = await this.prisma.user.findUnique({
+      where: { id: teacherId },
+      select: { email: true },
+    });
+    return user?.email ?? null;
+  }
+
+  /**
+   * Retorna um identificador legível (email do professor) para a instância,
+   * usado nos logs para distinguir webhooks de professores diferentes.
+   */
+  private async describeInstanceOwner(instanceName: string) {
+    const user = await this.prisma.user.findUnique({
+      where: { whatsapp_instance_name: instanceName },
+      select: { email: true },
+    });
+    if (user?.email) return user.email;
+
+    const teacherId = await this.resolveTeacherIdFromInstance(instanceName);
+    if (!teacherId) return instanceName;
+
+    return (await this.getTeacherEmail(teacherId)) ?? instanceName;
+  }
+
   async resolveInstanceName(teacherId: string): Promise<string> {
     const user = await this.prisma.user.findUnique({
       where: { id: teacherId },
@@ -231,16 +259,7 @@ export class WhatsappService {
     const existingInstance = await this.fetchInstance(instanceName);
 
     if (existingInstance) {
-      if (this.getWebhookUrl()) {
-        try {
-          await this.setWebhook(instanceName);
-        } catch (e) {
-          this.logger.error(
-            `[WEBHOOK] Falha ao configurar webhook para ${instanceName}`,
-            e,
-          );
-        }
-      }
+      await this.ensureWebhook(instanceName);
       return this.normalizeInstance(existingInstance, instanceName);
     }
 
@@ -266,16 +285,7 @@ export class WhatsappService {
       return this.normalizeInstance(null, instanceName);
     }
 
-    if (this.getWebhookUrl()) {
-      try {
-        await this.setWebhook(instanceName);
-      } catch (e) {
-        this.logger.error(
-          `[WEBHOOK] Falha ao configurar webhook para ${instanceName}`,
-          e,
-        );
-      }
-    }
+    await this.ensureWebhook(instanceName);
 
     for (let attempt = 1; attempt <= 5; attempt += 1) {
       const createdInstance = await this.fetchInstance(instanceName);
@@ -364,6 +374,72 @@ export class WhatsappService {
         base64: null,
         cached: false,
       },
+    };
+  }
+
+  /**
+   * Força o reinício da conexão da instância na Evolution API.
+   * Útil quando o WhatsApp aparece conectado no aparelho, mas a instância
+   * fica presa em "connecting" no servidor e deixa de executar ações.
+   */
+  async refreshInstance(teacherId: string) {
+    const instanceName = await this.resolveInstanceName(teacherId);
+    const teacherLabel = (await this.getTeacherEmail(teacherId)) ?? teacherId;
+
+    this.logger.log(
+      `[REFRESH] Atualizando instância ${instanceName} (${teacherLabel})...`,
+    );
+
+    this.qrCodeCache.delete(instanceName);
+
+    let restarted = false;
+
+    // Evolution API v2 expõe POST /instance/restart/{instance}.
+    // Algumas versões usam PUT, então tentamos ambos.
+    for (const method of ['post', 'put'] as const) {
+      try {
+        await this.http[method](`/instance/restart/${instanceName}`);
+        restarted = true;
+        break;
+      } catch (error) {
+        this.logger.warn(
+          `[REFRESH] ${method.toUpperCase()} /instance/restart/${instanceName} (${teacherLabel}) falhou: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      }
+    }
+
+    // Fallback: tenta solicitar uma nova conexão caso o restart não exista.
+    if (!restarted) {
+      try {
+        await this.http.post(`/instance/connect/${instanceName}`);
+        restarted = true;
+      } catch (error) {
+        this.logger.error(
+          `[REFRESH] Falha ao reiniciar/reconectar a instância ${instanceName} (${teacherLabel})`,
+          this.describeError(error),
+        );
+      }
+    }
+
+    // Dá um tempo para a Evolution API recalcular o estado da conexão.
+    await this.sleep(1500);
+
+    const instance = await this.getOrCreateInstance(teacherId);
+
+    if (instance.status === 'open') {
+      this.startTeacherSync(teacherId, true);
+    }
+
+    this.logger.log(
+      `[REFRESH] Instância ${instanceName} (${teacherLabel}) atualizada: status=${instance.status} refreshed=${restarted}`,
+    );
+
+    return {
+      ...instance,
+      refreshed: restarted,
+      webhookUrl: this.getWebhookUrl(),
     };
   }
 
@@ -3466,8 +3542,10 @@ export class WhatsappService {
         );
       }
 
+      const owner = await this.describeInstanceOwner(instanceName);
+
       this.logger.log(
-        `[STATUS] Conexao WhatsApp atualizada: ${connectionStatus}`,
+        `[STATUS] Conexao WhatsApp atualizada: ${connectionStatus} - ${owner}`,
       );
 
       return {
@@ -5096,6 +5174,37 @@ export class WhatsappService {
         this.describeError(error),
       );
       throw error;
+    }
+  }
+
+  /**
+   * Configura o webhook da instância apenas uma vez por processo.
+   * Em caso de falha, aguarda um cooldown antes de tentar de novo, para
+   * evitar repetir a chamada (e o log de erro) a cada polling de status/QR.
+   */
+  private async ensureWebhook(instanceName: string) {
+    if (!this.getWebhookUrl()) {
+      return;
+    }
+
+    if (this.webhookConfiguredInstances.has(instanceName)) {
+      return;
+    }
+
+    const lastFailure = this.webhookFailureCooldown.get(instanceName);
+    if (lastFailure && Date.now() - lastFailure < this.webhookRetryCooldownMs) {
+      return;
+    }
+
+    try {
+      await this.setWebhook(instanceName);
+      this.webhookConfiguredInstances.add(instanceName);
+      this.webhookFailureCooldown.delete(instanceName);
+    } catch (e) {
+      this.webhookFailureCooldown.set(instanceName, Date.now());
+      this.logger.warn(
+        `[WEBHOOK] Falha ao configurar webhook para ${instanceName}: ${this.describeError(e)}`,
+      );
     }
   }
 
